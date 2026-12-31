@@ -1,215 +1,95 @@
-import { Scene } from './three/scene'
+import { initWarehouse } from './warehouse'
 
-function initCarousels() {
-  document.querySelectorAll<HTMLElement>('[data-carousel]').forEach(carousel => {
-    const track = carousel.querySelector<HTMLElement>('[data-carousel-track]')
-    const dots = Array.from(carousel.querySelectorAll<HTMLButtonElement>('[data-carousel-dots] button'))
-    const prevBtn = carousel.querySelector<HTMLButtonElement>('[data-carousel-prev]')
-    const nextBtn = carousel.querySelector<HTMLButtonElement>('[data-carousel-next]')
-    if (!track) return
+/** Scroll each long screenshot inside its frame as the frame crosses the screen. */
+function initScreens() {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  const visible = new Set<HTMLElement>()
+  let queued = false
 
-    const count = track.children.length
-    let current = 0
-
-    const go = (index: number) => {
-      current = ((index % count) + count) % count
-      track.style.transform = `translateX(-${current * 100}%)`
-      dots.forEach((dot, i) => {
-        dot.style.opacity = i === current ? '1' : '0.4'
-      })
+  const update = () => {
+    queued = false
+    for (const screen of visible) {
+      const reel = screen.firstElementChild as HTMLElement
+      const rect = screen.getBoundingClientRect()
+      const spare = reel.offsetHeight - screen.clientHeight
+      // Hold the top of the page still until the frame is fully in view.
+      const start = window.innerHeight - rect.height
+      const progress = Math.min(Math.max((start - rect.top) / (start + rect.height * 0.6), 0), 1)
+      const travel = Math.min(spare, rect.height * 1.6)
+      screen.style.setProperty('--pan', `${(-travel * progress).toFixed(1)}px`)
     }
+  }
+  const queue = () => {
+    if (!queued) requestAnimationFrame(update)
+    queued = true
+  }
 
-    prevBtn?.addEventListener('click', e => {
-      e.stopPropagation()
-      go(current - 1)
-    })
-    nextBtn?.addEventListener('click', e => {
-      e.stopPropagation()
-      go(current + 1)
-    })
-    dots.forEach((dot, i) =>
-      dot.addEventListener('click', e => {
-        e.stopPropagation()
-        go(i)
-      }),
-    )
+  const observer = new IntersectionObserver(entries => {
+    for (const { target, isIntersecting } of entries) {
+      if (isIntersecting) visible.add(target as HTMLElement)
+      else visible.delete(target as HTMLElement)
+    }
+    queue()
   })
+  document.querySelectorAll<HTMLElement>('[data-pan]').forEach(screen => observer.observe(screen))
+  addEventListener('scroll', queue, { passive: true })
+  addEventListener('resize', queue)
 }
 
-async function fetchAllGithubStars() {
-  const links = document.querySelectorAll<HTMLAnchorElement>('a[data-github-repo]')
-  const repos = [...new Set(Array.from(links, el => el.dataset.githubRepo!))]
+/** Open a role when it is linked to, and mark the one being read in the tower. */
+function initRoles() {
+  const roles = [...document.querySelectorAll<HTMLDetailsElement>('.role')]
+  const links = new Map(
+    [...document.querySelectorAll<HTMLAnchorElement>('.tower-roles a')].map(link => [link.hash.slice(1), link]),
+  )
 
+  const openFromHash = () => {
+    const role = roles.find(item => item.id === location.hash.slice(1))
+    if (role) role.open = true
+  }
+  links.forEach((link, id) =>
+    link.addEventListener('click', () => {
+      const role = roles.find(item => item.id === id)
+      if (role) role.open = true
+    }),
+  )
+  addEventListener('hashchange', openFromHash)
+  openFromHash()
+
+  let current: string | undefined
+  const mark = () => {
+    const line = 180
+    const reading = roles.filter(role => role.getBoundingClientRect().top < line).pop() ?? roles[0]
+    if (reading.id === current) return
+    current = reading.id
+    links.forEach((link, id) => {
+      if (id === current) link.setAttribute('aria-current', 'true')
+      else link.removeAttribute('aria-current')
+    })
+  }
+  addEventListener('scroll', mark, { passive: true })
+  mark()
+}
+
+async function showGithubStars() {
+  const links = [...document.querySelectorAll<HTMLAnchorElement>('a[data-github-repo]')]
   await Promise.allSettled(
-    repos.map(async repo => {
-      try {
-        const res = await fetch(`https://api.github.com/repos/${repo}`, {
-          headers: { Accept: 'application/vnd.github+json' },
-        })
-        if (!res.ok) return
-        const { stargazers_count } = await res.json()
-        if (typeof stargazers_count !== 'number') return
-
-        document.querySelectorAll<HTMLAnchorElement>(`a[data-github-repo="${CSS.escape(repo)}"]`).forEach(link => {
-          const badge = document.createElement('span')
-          badge.className = 'flex items-center gap-1 text-gray-600 text-xs'
-          badge.textContent = `\u2605 ${stargazers_count.toLocaleString()}`
-          link.insertAdjacentElement('afterend', badge)
-        })
-      } catch {
-        // keep silent
-      }
+    links.map(async link => {
+      const response = await fetch(`https://api.github.com/repos/${link.dataset.githubRepo}`, {
+        headers: { Accept: 'application/vnd.github+json' },
+      })
+      if (!response.ok) return
+      const { stargazers_count: count } = await response.json()
+      if (typeof count !== 'number' || count === 0) return
+      const stars = document.createElement('span')
+      stars.className = 'stars'
+      stars.textContent = `${count.toLocaleString()} ${count === 1 ? 'star' : 'stars'}`
+      link.after(stars)
     }),
   )
 }
 
-class App {
-  scene: Scene
-  private scrollProgress = 0
-  private scrollVelocity = 0
-  private lastScrollY = 0
-  private observedElements: Map<Element, number> = new Map()
-
-  constructor() {
-    const canvas = document.getElementById('canvas') as HTMLCanvasElement
-    if (!canvas) {
-      throw new Error('Canvas element not found')
-    }
-
-    this.scene = new Scene(canvas)
-    this.setupEventListeners()
-    this.setupIntersectionObserver()
-    this.scene.animate(this.scrollProgress, this.scrollVelocity)
-  }
-
-  private setupEventListeners() {
-    let scrollTimeout: ReturnType<typeof setTimeout>
-
-    window.addEventListener('scroll', () => {
-      const maxScroll = document.documentElement.scrollHeight - window.innerHeight
-      this.scrollProgress = window.scrollY / maxScroll
-
-      // Calculate scroll velocity
-      const currentScrollY = window.scrollY
-      const scrollDelta = currentScrollY - this.lastScrollY
-      this.scrollVelocity = Math.min(Math.abs(scrollDelta) * 0.1, 3) // Clamp between 0-3
-      this.lastScrollY = currentScrollY
-
-      // Gradually decay velocity
-      clearTimeout(scrollTimeout)
-      scrollTimeout = setTimeout(() => {
-        this.scrollVelocity *= 0.98
-      }, 50)
-    })
-
-    document.addEventListener('click', (e: MouseEvent) => {
-      const target = e.target as HTMLElement
-      if (target.tagName === 'A' && target.getAttribute('href')?.startsWith('#')) {
-        e.preventDefault()
-        const href = target.getAttribute('href')
-        if (href) {
-          const element = document.querySelector(href)
-          if (element) {
-            element.scrollIntoView({ behavior: 'smooth' })
-          }
-        }
-      }
-    })
-
-    // Add ripple effect on button clicks
-    document.addEventListener('click', (e: MouseEvent) => {
-      const target = e.target as HTMLElement
-      if (target.tagName === 'BUTTON' && !target.classList.contains('ripple-active')) {
-        this.createRippleEffect(e, target)
-      }
-    })
-  }
-
-  private createRippleEffect(e: MouseEvent, button: HTMLElement) {
-    const rect = button.getBoundingClientRect()
-    const x = e.clientX - rect.left
-    const y = e.clientY - rect.top
-    const size = Math.max(rect.width, rect.height)
-
-    const ripple = document.createElement('span')
-    ripple.style.position = 'absolute'
-    ripple.style.left = x - size / 2 + 'px'
-    ripple.style.top = y - size / 2 + 'px'
-    ripple.style.width = size + 'px'
-    ripple.style.height = size + 'px'
-    ripple.style.borderRadius = '50%'
-    ripple.style.background = 'rgba(0, 217, 255, 0.5)'
-    ripple.style.pointerEvents = 'none'
-    ripple.style.animation = 'ripple 0.6s ease-out'
-
-    button.style.position = 'relative'
-    button.style.overflow = 'hidden'
-    button.appendChild(ripple)
-
-    setTimeout(() => ripple.remove(), 600)
-  }
-
-  private setupIntersectionObserver() {
-    const observerOptions = {
-      threshold: 0.1,
-      rootMargin: '0px 0px -50px 0px',
-    }
-
-    const observer = new IntersectionObserver(entries => {
-      entries.forEach(entry => {
-        if (entry.isIntersecting) {
-          entry.target.classList.add('in-view')
-          const delay = this.observedElements.get(entry.target) || 0
-          if (entry.target instanceof HTMLElement) {
-            entry.target.style.animationDelay = delay + 'ms'
-          }
-        }
-      })
-    }, observerOptions)
-
-    // Observe all animated elements
-    const animatedElements = document.querySelectorAll('section > *:not(h3), .p-6, h4, p')
-    animatedElements.forEach((el, index) => {
-      this.observedElements.set(el, index * 50)
-      observer.observe(el)
-    })
-  }
-}
-
-// Add ripple animation keyframe
-const style = document.createElement('style')
-style.textContent = `
-  @keyframes ripple {
-    to {
-      transform: scale(4);
-      opacity: 0;
-    }
-  }
-  
-  .in-view {
-    animation: fadeInUp 0.6s ease-out forwards !important;
-  }
-
-  .screenshot-pan {
-    display: block;
-    width: 100%;
-    transition: transform 3s ease-in-out;
-  }
-  .screenshot-pan-container:hover .screenshot-pan {
-    transform: translateY(calc(-100% + 18rem));
-  }
-`
-document.head.appendChild(style)
-
-// Initialize app when DOM is ready
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => {
-    new App()
-    initCarousels()
-    fetchAllGithubStars()
-  })
-} else {
-  new App()
-  initCarousels()
-  fetchAllGithubStars()
-}
+initWarehouse()
+initScreens()
+initRoles()
+showGithubStars()

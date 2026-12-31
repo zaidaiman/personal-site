@@ -2,13 +2,17 @@ export default {
   content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
   theme: {
     extend: {
+      // The values live in src/styles/main.css, so utilities and custom CSS agree.
       colors: {
-        primary: '#1a1a1a',
-        secondary: '#2d2d2d',
-        accent: '#00d9ff',
+        page: 'var(--page)',
+        panel: 'var(--panel)',
+        accent: 'var(--accent)',
+        ink: 'var(--ink)',
+        steel: 'var(--steel)',
+        alert: 'var(--alert)',
       },
       fontFamily: {
-        sans: ['Inter', 'sans-serif'],
+        sans: ['National Park Variable', 'Trebuchet MS', 'sans-serif'],
       },
     },
   },

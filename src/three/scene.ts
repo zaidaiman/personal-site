@@ -1,369 +1,383 @@
 import * as THREE from 'three'
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js'
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
+import { CELL_H, CELL_W, Warehouse, type SimEvents } from './sim'
 
+/** The warehouse takes its colours from the CSS variables in main.css. */
+function readColors() {
+  const styles = getComputedStyle(document.documentElement)
+  const read = (name: string) => new THREE.Color(styles.getPropertyValue(name).trim())
+  return {
+    nameTote: read('--accent'),
+    stock: read('--stock'),
+    rack: read('--rack'),
+    backPanel: read('--rack-back'),
+    crane: read('--alert'),
+    craneDown: read('--crane-off'),
+    page: read('--page'),
+  }
+}
+
+const TOTE_DEPTH = 1.5
+const MAST_Z = 3.05
+const HOVER_RADIUS = 3.6
+
+/** Draws a Warehouse and turns pointer input into world positions. */
 export class Scene {
-  scene: THREE.Scene
-  camera: THREE.PerspectiveCamera
-  renderer: THREE.WebGLRenderer
-  particles: THREE.Points | null = null
-  meshes: THREE.Mesh[] = []
-  trees: THREE.Group[] = []
-  animationId: number | null = null
-  mousePos = { x: 0, y: 0 }
-  particleSizes: Float32Array | null = null
-  originalSizes: Float32Array | null = null
-  time = 0
+  readonly sim: Warehouse
+  private readonly renderer: THREE.WebGLRenderer
+  private readonly scene = new THREE.Scene()
+  private readonly camera = new THREE.PerspectiveCamera(24, 1, 1, 400)
+  private readonly totes: THREE.InstancedMesh
+  private readonly cranes: { mast: THREE.Group; carriage: THREE.Group; forks: THREE.Object3D }[] = []
+  private readonly colors = readColors()
+  private readonly craneMaterial = new THREE.MeshStandardMaterial({ color: this.colors.crane, roughness: 0.45 })
+  private readonly craneColor = this.colors.crane.clone()
+  private readonly lift: Float32Array
+  private readonly pointer = new THREE.Vector2(0, 0)
+  private readonly hover = { x: -999, y: -999, active: false }
+  private readonly raycaster = new THREE.Raycaster()
+  private readonly frontPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -1)
+  private readonly target = new THREE.Vector3()
+  private readonly resize: ResizeObserver
+  private distance = 60
+  private yaw = -0.62
+  private pitch = 0.3
+  private scroll = 0
+  private frame = 0
+  private last = 0
+  private playing = false
+  private frames = 0
+  private slowness = 0
+  private reduced = false
 
-  constructor(canvas: HTMLCanvasElement) {
-    // Scene setup
-    this.scene = new THREE.Scene()
-    this.scene.background = new THREE.Color(0x1a1a1a)
+  constructor(
+    private readonly canvas: HTMLCanvasElement,
+    readonly narrow: boolean,
+    events: SimEvents,
+    random?: () => number,
+  ) {
+    this.sim = new Warehouse(
+      { lines: narrow ? ['ZAID', 'AIMAN'] : ['ZAID AIMAN'], bleed: narrow ? 10 : 22 },
+      events,
+      random,
+    )
+    this.lift = new Float32Array(this.sim.totes.length)
 
-    // Camera setup
-    const width = window.innerWidth
-    const height = window.innerHeight
-    this.camera = new THREE.PerspectiveCamera(75, width / height, 0.1, 1000)
-    this.camera.position.z = 30
-
-    // Renderer setup
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true })
-    this.renderer.setSize(width, height)
-    this.renderer.setPixelRatio(window.devicePixelRatio)
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     this.renderer.shadowMap.enabled = true
+    this.renderer.shadowMap.type = THREE.PCFShadowMap
 
-    this.initScene()
-    this.handleResize()
-    this.setupMouseTracking()
+    this.addLights()
+    this.addRack()
+    this.totes = this.addTotes()
+    this.addCranes()
+
+    this.resize = new ResizeObserver(() => this.fit())
+    this.resize.observe(canvas)
+    this.fit()
+    this.listen()
   }
 
-  private initScene() {
-    // Enhanced Lighting
-    const ambientLight = new THREE.AmbientLight(0xffffff, 0.3)
-    this.scene.add(ambientLight)
-
-    // Primary cyan light
-    const pointLight = new THREE.PointLight(0x00d9ff, 1.5)
-    pointLight.position.set(25, 25, 20)
-    pointLight.castShadow = true
-    this.scene.add(pointLight)
-
-    // Magenta accent light
-    const pointLight2 = new THREE.PointLight(0xff00ff, 0.8)
-    pointLight2.position.set(-25, -25, 15)
-    this.scene.add(pointLight2)
-
-    // Moving light for extra depth
-    const pointLight3 = new THREE.PointLight(0x00ffff, 0.5)
-    pointLight3.position.set(0, 0, 30)
-    this.scene.add(pointLight3)
-
-    // Create particles
-    this.createParticles()
-
-    // Create multiple rotating meshes
-    this.createMeshes()
-
-    // Create trees
-    this.createTrees()
-  }
-
-  private createParticles() {
-    const particleCount = 1000 // Reduced from 1500
-    const geometry = new THREE.BufferGeometry()
-
-    const positions = new Float32Array(particleCount * 3)
-    const velocities = new Float32Array(particleCount * 3)
-    const sizes = new Float32Array(particleCount)
-    const originalSizes = new Float32Array(particleCount)
-
-    for (let i = 0; i < particleCount; i++) {
-      const idx = i * 3
-      positions[idx] = (Math.random() - 0.5) * 120
-      positions[idx + 1] = (Math.random() - 0.5) * 120
-      positions[idx + 2] = (Math.random() - 0.5) * 120
-
-      velocities[idx] = (Math.random() - 0.5) * 0.4
-      velocities[idx + 1] = (Math.random() - 0.5) * 0.4
-      velocities[idx + 2] = (Math.random() - 0.5) * 0.4
-
-      const size = Math.random() * 0.8 + 0.3
-      sizes[i] = size
-      originalSizes[i] = size
+  play() {
+    if (this.playing) return
+    this.playing = true
+    this.last = performance.now()
+    const tick = (now: number) => {
+      this.frame = requestAnimationFrame(tick)
+      const dt = Math.min((now - this.last) / 1000, 0.25)
+      this.last = now
+      // Small fixed steps keep the warehouse at normal speed when frames are slow.
+      for (let left = dt; left > 0; left -= 0.02) this.sim.update(Math.min(left, 0.02))
+      this.draw(dt)
+      this.watchSpeed(dt)
     }
-
-    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-    geometry.setAttribute('velocity', new THREE.BufferAttribute(velocities, 3))
-    geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1))
-
-    const material = new THREE.PointsMaterial({
-      color: 0x00d9ff,
-      size: 1,
-      sizeAttenuation: true,
-      transparent: true,
-      opacity: 0.7,
-    })
-
-    this.particles = new THREE.Points(geometry, material)
-    this.particleSizes = sizes
-    this.originalSizes = originalSizes
-    this.scene.add(this.particles)
+    this.frame = requestAnimationFrame(tick)
   }
 
-  private createMeshes() {
-    // Main icosahedron
-    const geo1 = new THREE.IcosahedronGeometry(15, 6)
-    const mat1 = new THREE.MeshPhongMaterial({
-      color: 0x00d9ff,
-      wireframe: false,
-      transparent: true,
-      opacity: 0.15,
-      emissive: 0x00d9ff,
-      emissiveIntensity: 0.3,
-    })
-    const mesh1 = new THREE.Mesh(geo1, mat1)
-    mesh1.position.set(0, 0, 0)
-    this.scene.add(mesh1)
-    this.meshes.push(mesh1)
-
-    // Rotating octahedron
-    const geo2 = new THREE.OctahedronGeometry(12, 2)
-    const mat2 = new THREE.MeshPhongMaterial({
-      color: 0xff00ff,
-      wireframe: false,
-      transparent: true,
-      opacity: 0.1,
-      emissive: 0xff00ff,
-      emissiveIntensity: 0.2,
-    })
-    const mesh2 = new THREE.Mesh(geo2, mat2)
-    mesh2.position.set(15, 15, -10)
-    this.scene.add(mesh2)
-    this.meshes.push(mesh2)
-
-    // Counter-rotating tetrahedron
-    const geo3 = new THREE.TetrahedronGeometry(10, 1)
-    const mat3 = new THREE.MeshPhongMaterial({
-      color: 0x00ffff,
-      wireframe: false,
-      transparent: true,
-      opacity: 0.08,
-      emissive: 0x00ffff,
-      emissiveIntensity: 0.15,
-    })
-    const mesh3 = new THREE.Mesh(geo3, mat3)
-    mesh3.position.set(-15, -15, -5)
-    this.scene.add(mesh3)
-    this.meshes.push(mesh3)
+  pause() {
+    this.playing = false
+    cancelAnimationFrame(this.frame)
   }
 
-  private createTrees() {
-    // Simplified tree creation using basic geometries
-    const createSimpleTree = (x: number, y: number, z: number) => {
-      const treeGroup = new THREE.Group()
-      treeGroup.position.set(x, y, z)
-
-      // Trunk
-      const trunkGeo = new THREE.CylinderGeometry(0.5, 0.8, 6, 5)
-      const trunkMat = new THREE.MeshPhongMaterial({
-        color: 0x1e4d3e,
-        transparent: true,
-        opacity: 0.6,
-      })
-      const trunk = new THREE.Mesh(trunkGeo, trunkMat)
-      trunk.position.y = 3
-      treeGroup.add(trunk)
-
-      // Foliage - layered cones
-      const foliageMat = new THREE.MeshPhongMaterial({
-        color: 0x00aa66,
-        transparent: true,
-        opacity: 0.55,
-        emissive: 0x003d24,
-        emissiveIntensity: 0.1,
-      })
-
-      // Layer 1
-      const cone1 = new THREE.ConeGeometry(3, 4, 6)
-      const foliage1 = new THREE.Mesh(cone1, foliageMat)
-      foliage1.position.y = 6
-      treeGroup.add(foliage1)
-
-      // Layer 2
-      const cone2 = new THREE.ConeGeometry(2.2, 3.5, 6)
-      const foliage2 = new THREE.Mesh(cone2, foliageMat.clone())
-      foliage2.position.y = 7.5
-      treeGroup.add(foliage2)
-
-      // Layer 3 (top)
-      const cone3 = new THREE.ConeGeometry(1.5, 2.5, 6)
-      const foliage3 = new THREE.Mesh(cone3, foliageMat.clone())
-      foliage3.position.y = 8.5
-      treeGroup.add(foliage3)
-
-      this.scene.add(treeGroup)
-      this.trees.push(treeGroup)
-    }
-
-    // Create 3 trees
-    createSimpleTree(-40, -50, -30)
-    createSimpleTree(45, -45, -25)
-    createSimpleTree(0, -55, -50)
+  /** Skip the opening camera move and draw one still frame. */
+  still() {
+    this.yaw = this.restYaw()
+    this.pitch = this.restPitch()
+    this.draw(0)
   }
 
-  private handleResize() {
-    window.addEventListener('resize', () => {
-      const width = window.innerWidth
-      const height = window.innerHeight
-
-      this.camera.aspect = width / height
-      this.camera.updateProjectionMatrix()
-      this.renderer.setSize(width, height)
-    })
-  }
-
-  private setupMouseTracking() {
-    document.addEventListener('mousemove', (e: MouseEvent) => {
-      this.mousePos.x = (e.clientX / window.innerWidth) * 2 - 1
-      this.mousePos.y = -(e.clientY / window.innerHeight) * 2 + 1
-    })
-  }
-
-  animate(scrollProgress: number, scrollVelocity: number = 0) {
-    if (this.animationId) {
-      cancelAnimationFrame(this.animationId)
-    }
-
-    const tick = () => {
-      this.time += 0.016 // ~60fps
-
-      // Animate multiple meshes with different patterns
-      if (this.meshes.length > 0) {
-        // Main mesh - smooth rotation + scroll-based scaling
-        this.meshes[0].rotation.x += 0.00015 + scrollVelocity * 0.0002
-        this.meshes[0].rotation.y += 0.00025 + scrollVelocity * 0.0003
-        const scale0 = 1 + Math.sin(this.time * 0.5) * 0.08 + scrollProgress * 0.15
-        this.meshes[0].scale.z = scale0
-
-        // Second mesh - faster counter rotation + scroll influence
-        this.meshes[1].rotation.x -= 0.0003 + scrollVelocity * 0.0001
-        this.meshes[1].rotation.y += 0.00015 + scrollVelocity * 0.0002
-        this.meshes[1].rotation.z += 0.0002
-        const scale2 = 0.8 + Math.sin(this.time * 0.7 + 2 + scrollProgress * 4) * 0.12 + scrollVelocity * 0.2
-        this.meshes[1].scale.set(scale2, scale2, scale2)
-
-        // Third mesh - wobble + scroll distortion
-        this.meshes[2].rotation.x += 0.0002 + scrollVelocity * 0.00015
-        this.meshes[2].rotation.y -= 0.00035 + scrollProgress * 0.002
-        this.meshes[2].rotation.z += Math.sin(this.time * 0.3 + scrollProgress * 2) * 0.01
-        const offsetY = Math.sin(this.time * 0.4) * 8 + scrollProgress * 20
-        const offsetX = Math.cos(scrollProgress * 3) * 10
-        this.meshes[2].position.set(offsetX, -15 + offsetY, -5)
-      }
-
-      // Animate trees with subtle sway and scroll influence
-      if (this.trees.length > 0) {
-        this.trees.forEach((tree, treeIdx) => {
-          tree.rotation.z = Math.sin(this.time * 0.08 + treeIdx * 1.5) * 0.015 + scrollVelocity * 0.005
-          tree.rotation.x = Math.cos(this.time * 0.1 + treeIdx * 1.2) * 0.01 + scrollProgress * 0.03
-          tree.position.y = -55 + treeIdx * 2 + Math.sin(this.time * 0.06 + treeIdx) * 2 + scrollProgress * 25
-        })
-      }
-
-      // Animate particles with mouse + scroll interaction
-      if (this.particles && this.particleSizes && this.originalSizes) {
-        const positions = this.particles.geometry.attributes.position.array as Float32Array
-        const velocities = this.particles.geometry.attributes.velocity.array as Float32Array
-        const sizes = this.particles.geometry.attributes.size.array as Float32Array
-
-        const mouseX = this.mousePos.x * 40
-        const mouseY = this.mousePos.y * 40
-
-        // Scroll-based field distortion
-        const scrollDistortion = Math.sin(scrollProgress * Math.PI) * 0.5
-
-        for (let i = 0; i < positions.length; i += 3) {
-          const idx = i / 3
-
-          // Base movement with scroll velocity boost
-          positions[i] += velocities[i] * (1 + scrollVelocity * 0.3)
-          positions[i + 1] += velocities[i + 1] * (1 + scrollVelocity * 0.3)
-          positions[i + 2] += velocities[i + 2]
-
-          // Mouse repulsion effect
-          const dx = positions[i] - mouseX
-          const dy = positions[i + 1] - mouseY
-          const distance = Math.sqrt(dx * dx + dy * dy)
-
-          if (distance < 30) {
-            const force = (30 - distance) / 30
-            velocities[i] += (dx / distance) * force * 0.3
-            velocities[i + 1] += (dy / distance) * force * 0.3
-
-            // Pulse size on proximity
-            sizes[idx] = this.originalSizes[idx] * (1 + force * 1.5)
-          } else {
-            // Decay back to original size with scroll influence
-            const targetSize = this.originalSizes[idx] * (1 + scrollVelocity * 0.3)
-            sizes[idx] += (targetSize - sizes[idx]) * 0.1
-          }
-
-          // Enhanced damping based on scroll
-          const damping = 0.98 - scrollVelocity * 0.02
-          velocities[i] *= damping
-          velocities[i + 1] *= damping
-          velocities[i + 2] *= damping
-
-          // Scroll-based field distortion - particles compress on scroll
-          const distortionFactor = 1 + scrollDistortion * 0.2
-          if (Math.abs(positions[i]) > 70 * distortionFactor) velocities[i] *= -1
-          if (Math.abs(positions[i + 1]) > 70 * distortionFactor) velocities[i + 1] *= -1
-          if (Math.abs(positions[i + 2]) > 70) velocities[i + 2] *= -1
-
-          // Wave motion + scroll trails
-          const waveAmplitude = 0.02 + scrollVelocity * 0.05
-          positions[i + 1] += Math.sin(this.time * 0.2 + idx * 0.01 + scrollProgress * 4) * waveAmplitude
-
-          // Scroll-based vertical drift
-          positions[i + 1] += scrollVelocity * 0.5
-        }
-
-        this.particles.geometry.attributes.position.needsUpdate = true
-        this.particles.geometry.attributes.size.needsUpdate = true
-      }
-
-      // Dynamic camera based on scroll with smooth zoom
-      this.camera.position.y = scrollProgress * 45
-      this.camera.position.z = 30 + scrollVelocity * 5 // Zoom based on scroll speed
-
-      // Camera rotation influenced by scroll
-      this.camera.position.x = Math.sin(this.time * 0.1 + scrollProgress * 2) * 2
-
-      // Color cycling on lights with scroll modulation
-      if (this.scene.children.length > 0) {
-        const lights = this.scene.children.filter(c => c instanceof THREE.Light) as THREE.Light[]
-
-        // Dynamic light intensity based on scroll velocity
-        if (lights[1] instanceof THREE.PointLight) {
-          const hue = (this.time * 0.05 + scrollProgress * 1.5) % Math.PI
-          lights[1].color.setHSL((Math.sin(hue) * 0.1 + 0.65) % 1, 1, 0.5)
-          lights[1].intensity = 1.5 + scrollVelocity * 0.5 // Pulse on fast scroll
-        }
-
-        if (lights[2] instanceof THREE.PointLight) {
-          lights[2].intensity = 0.8 + Math.sin(scrollProgress * 3) * 0.3
-        }
-      }
-
-      this.renderer.render(this.scene, this.camera)
-      this.animationId = requestAnimationFrame(tick)
-    }
-
-    tick()
+  setScroll(progress: number) {
+    this.scroll = progress
   }
 
   dispose() {
-    if (this.animationId) {
-      cancelAnimationFrame(this.animationId)
-    }
+    this.pause()
+    this.resize.disconnect()
     this.renderer.dispose()
+    this.renderer.forceContextLoss()
+  }
+
+  /** On slow devices, draw fewer pixels and refresh shadows less often. */
+  private watchSpeed(dt: number) {
+    this.frames++
+    this.slowness += (dt - this.slowness) * 0.1
+    if (!this.reduced && this.frames > 40 && this.slowness > 0.034) {
+      this.reduced = true
+      this.renderer.setPixelRatio(1)
+      this.renderer.shadowMap.autoUpdate = false
+      this.fit()
+    }
+    if (this.reduced && this.frames % 3 === 0) this.renderer.shadowMap.needsUpdate = true
+  }
+
+  private addLights() {
+    this.scene.add(new THREE.HemisphereLight(0xffffff, this.colors.page, 2.3))
+    const sun = new THREE.DirectionalLight(0xfffaf2, 1.7)
+    const width = this.sim.cols * CELL_W
+    const height = this.sim.rows * CELL_H
+    const cx = width / 2
+    sun.position.set(cx - 26, height + 26, 44)
+    sun.target.position.set(cx, height / 2, 0)
+    sun.castShadow = true
+    sun.shadow.mapSize.set(this.narrow ? 2048 : 4096, 2048)
+    sun.shadow.camera.left = -width / 2 - 6
+    sun.shadow.camera.right = width / 2 + 6
+    sun.shadow.camera.top = height
+    sun.shadow.camera.bottom = -height
+    sun.shadow.camera.near = 10
+    sun.shadow.camera.far = 110
+    sun.shadow.bias = -0.0008
+    sun.shadow.normalBias = 0.03
+    sun.shadow.radius = 3
+    this.scene.add(sun, sun.target)
+  }
+
+  private addRack() {
+    const { cols, rows } = this.sim
+    const width = cols * CELL_W
+    const height = rows * CELL_H
+    const steel = new THREE.MeshStandardMaterial({ color: this.colors.rack, roughness: 0.7 })
+    const midX = width / 2 - CELL_W / 2
+
+    const beams = new THREE.InstancedMesh(new THREE.BoxGeometry(width, 0.12, TOTE_DEPTH), steel, rows + 1)
+    const matrix = new THREE.Matrix4()
+    for (let r = 0; r <= rows; r++) {
+      beams.setMatrixAt(r, matrix.makeTranslation(midX, r * CELL_H - CELL_H / 2, -0.05))
+    }
+
+    const every = 6
+    const count = Math.floor(cols / every) + 1
+    const uprights = new THREE.InstancedMesh(new THREE.BoxGeometry(0.1, height + 0.8, 0.16), steel, count)
+    for (let i = 0; i < count; i++) {
+      uprights.setMatrixAt(i, matrix.makeTranslation(i * every - CELL_W / 2, height / 2 - CELL_H / 2 - 0.1, TOTE_DEPTH / 2 - 0.02))
+    }
+
+    const panel = new THREE.Mesh(
+      new THREE.PlaneGeometry(width, height),
+      new THREE.MeshStandardMaterial({ color: this.colors.backPanel, roughness: 0.95 }),
+    )
+    panel.position.set(midX, height / 2 - CELL_H / 2, -TOTE_DEPTH / 2)
+
+    // The floor is only a shadow, so the rack stands on the page itself.
+    const floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(width + 80, 60),
+      new THREE.ShadowMaterial({ color: 0x050a14, opacity: 0.26 }),
+    )
+    floor.rotation.x = -Math.PI / 2
+    floor.position.set(midX, -CELL_H / 2 - 0.45, 24)
+
+    const railGeometry = new THREE.BoxGeometry(width, 0.14, 0.22)
+    const rail = new THREE.Mesh(railGeometry, steel)
+    rail.position.set(midX, -CELL_H / 2 - 0.36, MAST_Z)
+
+    for (const mesh of [beams, uprights, rail]) {
+      mesh.castShadow = true
+      mesh.receiveShadow = true
+    }
+    panel.receiveShadow = true
+    floor.receiveShadow = true
+    this.scene.add(beams, uprights, panel, floor, rail)
+  }
+
+  private addTotes() {
+    const tint = (geometry: THREE.BufferGeometry, shade: number) => {
+      const plain = geometry.index ? geometry.toNonIndexed() : geometry
+      const count = plain.attributes.position.count
+      plain.setAttribute('color', new THREE.BufferAttribute(new Float32Array(count * 3).fill(shade), 3))
+      plain.deleteAttribute('uv')
+      return plain
+    }
+    const body = tint(new RoundedBoxGeometry(0.82, 0.78, TOTE_DEPTH, 1, 0.06), 1)
+    const rim = tint(new RoundedBoxGeometry(0.9, 0.15, TOTE_DEPTH + 0.08, 1, 0.05).translate(0, 0.33, 0), 1.12)
+    const grip = tint(new THREE.BoxGeometry(0.34, 0.1, 0.03).translate(0, 0.1, TOTE_DEPTH / 2), 0.45)
+    const geometry = mergeGeometries([body, rim, grip])
+
+    const mesh = new THREE.InstancedMesh(
+      geometry,
+      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55 }),
+      this.sim.totes.length,
+    )
+    mesh.castShadow = true
+    mesh.receiveShadow = true
+    mesh.frustumCulled = false
+    const color = new THREE.Color()
+    this.sim.totes.forEach((tote, i) => {
+      if (tote.name) color.copy(this.colors.nameTote)
+      else color.copy(this.colors.stock).offsetHSL(0, 0, (((i * 7) % 4) - 1.5) * 0.018)
+      mesh.setColorAt(i, color)
+    })
+    this.scene.add(mesh)
+    return mesh
+  }
+
+  private addCranes() {
+    const height = this.sim.rows * CELL_H + 0.6
+    const part = (w: number, h: number, d: number, x: number, y: number, z: number) => {
+      const mesh = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 1, 0.04), this.craneMaterial)
+      mesh.position.set(x, y, z)
+      mesh.castShadow = true
+      return mesh
+    }
+    for (let i = 0; i < this.sim.cranes.length; i++) {
+      const mast = new THREE.Group()
+      mast.add(part(0.13, height, 0.13, 0, height / 2 - CELL_H, MAST_Z), part(0.9, 0.26, 0.5, 0, -CELL_H + 0.2, MAST_Z))
+      const carriage = new THREE.Group()
+      carriage.add(part(1.06, 0.1, 0.36, 0, -0.5, 2.75), part(0.1, 0.62, 0.3, -0.52, -0.22, 2.78), part(0.1, 0.62, 0.3, 0.52, -0.22, 2.78))
+      const forks = new THREE.Group()
+      forks.add(part(0.12, 0.07, 1.5, -0.22, -0.45, 1.9), part(0.12, 0.07, 1.5, 0.22, -0.45, 1.9))
+      carriage.add(forks)
+      this.scene.add(mast, carriage)
+      this.cranes.push({ mast, carriage, forks })
+    }
+  }
+
+  private listen() {
+    const locate = (event: PointerEvent | MouseEvent) => {
+      const rect = this.canvas.getBoundingClientRect()
+      this.pointer.set(
+        ((event.clientX - rect.left) / rect.width) * 2 - 1,
+        -((event.clientY - rect.top) / rect.height) * 2 + 1,
+      )
+      this.raycaster.setFromCamera(this.pointer, this.camera)
+      const hit = this.raycaster.ray.intersectPlane(this.frontPlane, new THREE.Vector3())
+      if (hit) {
+        this.hover.x = hit.x / CELL_W
+        this.hover.y = hit.y / CELL_H
+      }
+    }
+    this.canvas.addEventListener('pointermove', event => {
+      if (event.pointerType === 'touch') return
+      locate(event)
+      this.hover.active = true
+    })
+    this.canvas.addEventListener('pointerleave', () => {
+      this.hover.active = false
+      this.pointer.set(0, 0)
+    })
+    this.canvas.addEventListener('click', event => {
+      locate(event)
+      this.sim.knock(this.hover.x, this.hover.y, this.narrow ? 3.4 : 4.2)
+    })
+  }
+
+  private restYaw() {
+    return this.narrow ? -0.1 : -0.17
+  }
+
+  private restPitch() {
+    return this.narrow ? 0.1 : 0.13
+  }
+
+  private placeCamera(yaw: number, pitch: number, distance: number) {
+    this.camera.position.set(
+      this.target.x + Math.sin(yaw) * Math.cos(pitch) * distance,
+      this.target.y + Math.sin(pitch) * distance,
+      this.target.z + Math.cos(yaw) * Math.cos(pitch) * distance,
+    )
+    this.camera.lookAt(this.target)
+    this.camera.updateMatrixWorld()
+  }
+
+  /** Find the camera distance and aim that fit the name to the canvas. */
+  private fit() {
+    const width = this.canvas.clientWidth
+    const height = this.canvas.clientHeight
+    if (!width || !height) return
+    this.renderer.setSize(width, height, false)
+    this.camera.aspect = width / height
+    this.camera.updateProjectionMatrix()
+
+    const { nameStart, nameCols, rows } = this.sim
+    const left = (nameStart - 1.4) * CELL_W
+    const right = (nameStart + nameCols + 0.4) * CELL_W
+    const bottom = -CELL_H - 0.8
+    const top = rows * CELL_H - 0.2
+    const corners = [left, right].flatMap(x => [bottom, top].map(y => new THREE.Vector3(x, y, 1)))
+    this.target.set((left + right) / 2, (bottom + top) / 2, 0)
+    this.distance = 80
+
+    const point = new THREE.Vector3()
+    for (let i = 0; i < 24; i++) {
+      this.placeCamera(this.restYaw(), this.restPitch(), this.distance)
+      const seen = corners.map(corner => point.copy(corner).project(this.camera).clone())
+      const xs = seen.map(p => p.x)
+      const ys = seen.map(p => p.y)
+      const spanX = (Math.max(...xs) - Math.min(...xs)) / 2
+      const spanY = (Math.max(...ys) - Math.min(...ys)) / 2
+      const halfHeight = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) * this.distance
+      this.target.x += ((Math.max(...xs) + Math.min(...xs)) / 2) * halfHeight * this.camera.aspect
+      this.target.y += ((Math.max(...ys) + Math.min(...ys)) / 2) * halfHeight
+      this.distance *= Math.max(spanX / 0.97, spanY / 0.97)
+    }
+    // Masts stand in front of the rack, so shift each one onto the line of sight
+    // through its gap. Otherwise perspective would park them over the letters.
+    const { x, z } = this.camera.position
+    for (const crane of this.sim.cranes) {
+      const gap = crane.gap * CELL_W
+      crane.home = (gap + (x - gap) * ((MAST_Z - 1.2) / (z - 1.2))) / CELL_W
+      if (crane.step === 'idle' && !this.playing) crane.x = crane.home
+    }
+    if (!this.playing) this.draw(0)
+  }
+
+  private draw(dt: number) {
+    const follow = 1 - Math.exp(-dt * 2.6)
+    const yaw = this.restYaw() + this.pointer.x * 0.07 - this.scroll * 0.35
+    const pitch = this.restPitch() - this.pointer.y * 0.035 + this.scroll * 0.3
+    this.yaw += (yaw - this.yaw) * follow
+    this.pitch += (pitch - this.pitch) * follow
+    this.placeCamera(this.yaw, this.pitch, this.distance)
+
+    const matrix = new THREE.Matrix4()
+    const position = new THREE.Vector3()
+    const scale = new THREE.Vector3(1, 1, 1)
+    const rotation = new THREE.Quaternion()
+    const euler = new THREE.Euler()
+    const settle = 1 - Math.exp(-dt * 14)
+    this.sim.totes.forEach((tote, i) => {
+      let lift = 0
+      if (this.hover.active && tote.state === 'stored') {
+        const distance = Math.hypot(tote.x - this.hover.x, tote.y - this.hover.y)
+        if (distance < HOVER_RADIUS) lift = Math.pow(1 - distance / HOVER_RADIUS, 1.5) * 0.8
+      }
+      this.lift[i] += (lift - this.lift[i]) * settle
+      position.set(tote.x * CELL_W, tote.y * CELL_H, tote.z + this.lift[i])
+      rotation.setFromEuler(euler.set(tote.spin, tote.spin * 0.6, 0))
+      this.totes.setMatrixAt(i, matrix.compose(position, rotation, scale))
+    })
+    this.totes.instanceMatrix.needsUpdate = true
+
+    this.sim.cranes.forEach((crane, i) => {
+      const view = this.cranes[i]
+      view.mast.position.x = crane.x * CELL_W
+      view.carriage.position.set(crane.x * CELL_W, crane.y * CELL_H, 0)
+      view.forks.position.z = -crane.reach * 1.1
+    })
+    this.craneColor.lerp(this.sim.phase === 'down' ? this.colors.craneDown : this.colors.crane, dt ? 1 - Math.exp(-dt * 8) : 1)
+    this.craneMaterial.color.copy(this.craneColor)
+
+    this.renderer.render(this.scene, this.camera)
   }
 }
